@@ -26,7 +26,9 @@ BINARY = Path(os.environ.get("OXGET_BINARY", str(ROOT / "target/debug/oxget")))
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         start, end = 0, len(DATA) - 1
-        partial = "Range" in self.headers
+        if self.path == "/continuous.bin":
+            self.server.requests += 1
+        partial = "Range" in self.headers and self.path != "/continuous.bin"
         if partial:
             start, end = map(int, self.headers["Range"][6:].split("-"))
         self.send_response(206 if partial else 200)
@@ -95,6 +97,7 @@ class Terminal:
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
+    server.requests = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     terminal = None
@@ -128,7 +131,7 @@ def main():
             time.sleep(0.05)
             terminal.send(str(urls) + "\r")
             terminal.wait(lambda: len(queue()["jobs"]) == 3, "runtime list addition")
-            # An independent AI/CLI client can operate the queue while the TUI owns it.
+            # An independent AI/CLI client can operate the queue while the TUI is attached.
             assert cli("status")["data"]["running"] is True
             assert cli("add", base + "/delta.bin", "--paused")["data"]["ids"] == [4]
             assert cli("pause", "2")["data"]["jobs"][0]["state"] == "paused"
@@ -152,6 +155,36 @@ def main():
             assert cli("stop")["data"]["running"] is False
             terminal.close()
             terminal = None
+
+        with tempfile.TemporaryDirectory(prefix="oxget-attach-") as directory:
+            output = Path(directory)
+            try:
+                cli("add", base + "/continuous.bin")
+                terminal = Terminal(output, "start")
+                terminal.wait(lambda: b"continuous.bin" in terminal.output and
+                              cli("status")["data"]["jobs"][0]["downloaded_bytes"] > 0,
+                              "active non-resumable download")
+                initial = cli("status")["data"]
+                assert initial["jobs"][0]["resume_supported"] is False
+                requests = server.requests
+                for shortcut, command in [("d", "attach"), ("\x1a", "start")]:
+                    terminal.send(shortcut)
+                    terminal.wait(lambda: terminal.process.poll() is not None, "detach")
+                    terminal.close()
+                    terminal = Terminal(output, command)
+                    terminal.wait(lambda: b"Overall" in terminal.output and
+                                  b"continuous.bin" in terminal.output, "reattach")
+                    status = cli("status")["data"]
+                    assert status["pid"] == initial["pid"]
+                    assert status["jobs"][0]["state"] == "downloading"
+                terminal.wait(lambda: (output / "continuous.bin").exists(), "continuous transfer")
+                assert (output / "continuous.bin").read_bytes() == DATA
+                assert server.requests == requests, "reattach restarted the download"
+                terminal.close()
+                terminal = None
+                assert cli("status")["data"]["running"] is False
+            finally:
+                cli("stop")
         print("TUI smoke passed: keys, CLI/IPC control, background additions, stop, restore, exact bytes")
     finally:
         if terminal is not None and terminal.process.poll() is None:

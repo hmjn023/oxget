@@ -162,9 +162,23 @@ pub async fn request_with_timeout(
     action: &Action,
     timeout: Duration,
 ) -> Result<Reply> {
+    request_inner(root, action, timeout, None).await
+}
+
+pub(crate) async fn request_for_worker(root: &Path, action: &Action, pid: u64) -> Result<Reply> {
+    request_inner(root, action, REQUEST_TIMEOUT, Some(pid)).await
+}
+
+async fn request_inner(
+    root: &Path,
+    action: &Action,
+    timeout: Duration,
+    pid: Option<u64>,
+) -> Result<Reply> {
     tokio::time::timeout(timeout, async {
         let endpoint: Endpoint =
             serde_json::from_slice(&tokio::fs::read(root.join("worker.json")).await?)?;
+        ensure!(pid.is_none_or(|id| id == u64::from(endpoint.pid)), "Worker has changed. Reattach to the new worker.");
         // Older workers silently ignore unknown Add fields. Never let them
         // accept a checksum job without actually verifying it. Read/stop remain
         // available so a running old worker can be upgraded gracefully.

@@ -6,22 +6,13 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use crossterm::{
-    event::{
-        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers,
-    },
-    execute,
-};
-use futures_util::StreamExt;
-use ratatui::widgets::TableState;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    control::{self, Action, Change, Failure, Placement, Reply},
+    control::{self, Action, Change, Failure, Reply},
     download::{self, Options, Outcome, Progress},
-    input, ipc,
+    ipc,
     model::{Queue, Status, Store},
     ui,
 };
@@ -40,8 +31,6 @@ pub struct App {
     pub output: PathBuf,
     pub parallel: usize,
     pub options: Options,
-    pub table: TableState,
-    pub input: Option<String>,
     pub message: String,
     pub active: HashMap<u64, Active>,
     client: reqwest::Client,
@@ -63,15 +52,12 @@ impl App {
         parallel: usize,
         options: Options,
     ) -> Result<Self> {
-        let selected = (!queue.jobs.is_empty()).then_some(0);
         Ok(Self {
             queue,
             store,
             output,
             parallel,
             options,
-            table: TableState::default().with_selected(selected),
-            input: None,
             message: "Ready — press a to add a URL or list file".into(),
             active: HashMap::new(),
             client: download::client()?,
@@ -170,6 +156,7 @@ impl App {
         let mut result = serde_json::json!({
             "running": running, "pid": if running { Some(std::process::id()) } else { None },
             "directory": self.output, "queue_paused": self.queue.held, "jobs": jobs,
+            "parallel": self.parallel, "connection_limit": self.options.connections,
             "overall": self.overall(), "exit_when_done": self.exit_when_done,
         });
         if action.mutates() {
@@ -194,11 +181,9 @@ impl App {
             self.shutdown().await.map_err(Failure::io)?;
             return Ok(self.snapshot(action, &Change::default()));
         }
-        let selected = self
-            .table
-            .selected()
-            .and_then(|i| self.queue.jobs.get(i))
-            .map(|job| job.id);
+        if matches!(action, Action::Status { id: None } | Action::Ready) {
+            return Ok(self.snapshot(action, &Change::default()));
+        }
         let mut next = self.queue.clone();
         let change = control::mutate(&mut next, &self.output, action)?;
         if action.mutates() {
@@ -227,17 +212,6 @@ impl App {
                     Err(error) => return Err(Failure::io(error)),
                 }
             }
-            let index = selected
-                .and_then(|id| self.queue.jobs.iter().position(|job| job.id == id))
-                .or_else(|| {
-                    (!self.queue.jobs.is_empty()).then(|| {
-                        self.table
-                            .selected()
-                            .unwrap_or(0)
-                            .min(self.queue.jobs.len() - 1)
-                    })
-                });
-            self.table.select(index);
             self.save().map_err(Failure::io)?;
             self.record(&format!(
                 "command={} ids={:?}",
@@ -392,139 +366,6 @@ impl App {
         self.save()
     }
 
-    pub fn select(&mut self, delta: isize) {
-        if self.queue.jobs.is_empty() {
-            self.table.select(None);
-            return;
-        }
-        let current = self.table.selected().unwrap_or(0);
-        self.table.select(Some(
-            current
-                .saturating_add_signed(delta)
-                .min(self.queue.jobs.len() - 1),
-        ));
-    }
-
-    pub async fn toggle_selected(&mut self) -> Result<()> {
-        let Some(job) = self.table.selected().and_then(|i| self.queue.jobs.get(i)) else {
-            return Ok(());
-        };
-        let ids = vec![job.id];
-        let action = match job.status {
-            Status::Downloading | Status::Verifying | Status::Queued => {
-                Action::Pause { ids, all: false }
-            }
-            Status::Paused => Action::Resume { ids, all: false },
-            Status::Failed | Status::VerificationFailed => Action::Retry { ids, failed: false },
-            Status::Done => return Ok(()),
-        };
-        self.command(&action).await?;
-        Ok(())
-    }
-
-    pub async fn toggle_all(&mut self) -> Result<()> {
-        let action = if self.queue.held {
-            Action::Resume {
-                ids: vec![],
-                all: true,
-            }
-        } else {
-            Action::Pause {
-                ids: vec![],
-                all: true,
-            }
-        };
-        self.command(&action).await?;
-        Ok(())
-    }
-
-    async fn key(&mut self, key: KeyEvent) -> Result<bool> {
-        if key.kind == KeyEventKind::Release {
-            return Ok(false);
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return Ok(true);
-        }
-        if let Some(value) = &mut self.input {
-            match key.code {
-                KeyCode::Esc => {
-                    self.input = None;
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                }
-                KeyCode::Enter => {
-                    let value = self.input.take().unwrap_or_default();
-                    match input::expand(&[value.trim().to_owned()]) {
-                        Ok(urls) => {
-                            let result = self
-                                .command(&Action::Add {
-                                    sha256: Default::default(),
-                                    urls,
-                                    paused: false,
-                                })
-                                .await?;
-                            self.message = format!(
-                                "Added {} download(s)",
-                                result["added_ids"].as_array().map_or(0, Vec::len)
-                            );
-                        }
-                        Err(error) => {
-                            self.message = format!("{error:#}");
-                        }
-                    }
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => value.push(c),
-                _ => {}
-            }
-            return Ok(false);
-        }
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
-            KeyCode::Down | KeyCode::Char('j') => self.select(1),
-            KeyCode::Up | KeyCode::Char('k') => self.select(-1),
-            KeyCode::Char(' ') => self.toggle_selected().await?,
-            KeyCode::Char('p' | 'P') => self.toggle_all().await?,
-            KeyCode::Char('a') => {
-                self.input = Some(String::new());
-            }
-            KeyCode::Char('K') | KeyCode::Char('J') => {
-                if let Some(index) = self.table.selected() {
-                    let target = if key.code == KeyCode::Char('K') {
-                        index.checked_sub(1)
-                    } else {
-                        index.checked_add(1)
-                    };
-                    if let Some(other) = target.and_then(|i| self.queue.jobs.get(i)) {
-                        let placement = if key.code == KeyCode::Char('K') {
-                            Placement::Before(other.id)
-                        } else {
-                            Placement::After(other.id)
-                        };
-                        self.command(&Action::Move {
-                            id: self.queue.jobs[index].id,
-                            placement,
-                        })
-                        .await?;
-                    }
-                }
-            }
-            KeyCode::Char('r') => {
-                if let Some(job) = self.table.selected().and_then(|i| self.queue.jobs.get(i))
-                    && job.status.failed()
-                {
-                    self.command(&Action::Retry {
-                        ids: vec![job.id],
-                        failed: false,
-                    })
-                    .await?;
-                }
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
     async fn shutdown(&mut self) -> Result<()> {
         for job in &mut self.queue.jobs {
             if let Some(active) = self.active.get(&job.id) {
@@ -551,23 +392,11 @@ impl App {
         Ok(())
     }
 
-    pub async fn run(&mut self, interactive: bool) -> Result<()> {
-        self.run_mode(interactive, false).await
-    }
-
-    pub async fn run_worker(&mut self) -> Result<()> {
-        self.run_mode(false, true).await
-    }
-
-    async fn run_mode(&mut self, interactive: bool, keep_alive: bool) -> Result<()> {
+    pub async fn run(&mut self, keep_alive: bool) -> Result<()> {
         self.server = Some(ipc::Server::bind(&self.store.root).await?);
         self.running = true;
         self.record("worker_started")?;
-        let result = if interactive {
-            self.run_tui().await
-        } else {
-            self.run_headless(keep_alive).await
-        };
+        let result = self.run_headless(keep_alive).await;
         self.stopping = true;
         let shutdown = self.shutdown().await;
         self.running = false;
@@ -580,40 +409,11 @@ impl App {
         shutdown
     }
 
-    async fn run_tui(&mut self) -> Result<()> {
-        let mut terminal = ratatui::try_init()?;
-        let _guard = TerminalGuard;
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let mut events = EventStream::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        let signal = shutdown_signal();
-        tokio::pin!(signal);
-        loop {
-            if self.stopping {
-                break;
-            }
-            self.schedule()?;
-            self.sample();
-            terminal.draw(|frame| ui::draw(frame, self))?;
-            tokio::select! {
-                Some(call) = next_call(&mut self.server) => self.accept_call(call).await,
-                _ = &mut signal => break,
-                _ = tick.tick() => {},
-                result = self.tasks.join_next(), if !self.tasks.is_empty() => {
-                    if let Some(result) = result { let (id, result) = result?; self.finish(id, result)?; }
-                }
-                event = events.next() => match event {
-                    Some(Ok(Event::Key(key))) => { if self.key(key).await? { break; } },
-                    Some(Ok(Event::Paste(text))) => {
-                        if let Some(value) = &mut self.input { value.push_str(text.trim()); }
-                    }
-                    Some(Err(error)) => return Err(error.into()),
-                    None => break,
-                    _ => {},
-                }
-            }
-        }
-        Ok(())
+    fn should_exit_when_done(&self) -> bool {
+        self.exit_when_done
+            && (!self.require_ready || self.ready)
+            && self.tasks.is_empty()
+            && self.queue.jobs.iter().all(|job| job.status.terminal())
     }
 
     async fn run_headless(&mut self, keep_alive: bool) -> Result<()> {
@@ -631,12 +431,7 @@ impl App {
                 break;
             }
             self.schedule()?;
-            if (!keep_alive && self.tasks.is_empty())
-                || (self.exit_when_done
-                    && (!self.require_ready || self.ready)
-                    && self.tasks.is_empty()
-                    && self.queue.jobs.iter().all(|job| job.status.terminal()))
-            {
+            if (!keep_alive && self.tasks.is_empty()) || self.should_exit_when_done() {
                 break;
             }
             tokio::select! {
@@ -671,15 +466,7 @@ async fn next_call(server: &mut Option<ipc::Server>) -> Option<ipc::Call> {
     }
 }
 
-struct TerminalGuard;
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-        ratatui::restore();
-    }
-}
-
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         if let Ok(mut term) =
@@ -747,42 +534,5 @@ mod tests {
         app.queue.jobs[1].downloaded = 10;
         assert_eq!(app.overall()["percent"], 100.0);
         assert_eq!(app.overall()["eta_seconds"], 0);
-    }
-
-    #[tokio::test]
-    async fn pause_resume_reorder_and_global_pause_preserve_individual_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let mut queue = Queue::default();
-        queue.add(
-            vec![
-                "https://example.org/a".into(),
-                "https://example.org/b".into(),
-            ],
-            dir.path(),
-        );
-        let mut app = App::new(
-            queue,
-            store,
-            dir.path().into(),
-            1,
-            Options {
-                connections: 4,
-                retries: 0,
-            },
-        )
-        .unwrap();
-        app.toggle_selected().await.unwrap();
-        assert_eq!(app.queue.jobs[0].status, Status::Paused);
-        app.toggle_all().await.unwrap();
-        app.toggle_all().await.unwrap();
-        assert_eq!(app.queue.jobs[0].status, Status::Paused);
-        app.toggle_selected().await.unwrap();
-        assert_eq!(app.queue.jobs[0].status, Status::Queued);
-        app.key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT))
-            .await
-            .unwrap();
-        assert_eq!(app.queue.jobs[0].file_name, "b");
-        assert_eq!(app.table.selected(), Some(1));
     }
 }
