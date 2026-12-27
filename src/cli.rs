@@ -53,7 +53,7 @@ struct Cli {
     /// Return one versioned JSON result on stdout; logs go to stderr
     #[arg(long, global = true)]
     json: bool,
-    /// Disable the terminal UI in legacy mode
+    /// Disable the terminal UI for foreground downloads and start
     #[arg(long, global = true, conflicts_with = "paused")]
     no_tui: bool,
     /// Add new jobs paused; in legacy mode, pause the whole queue
@@ -101,7 +101,9 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<u64>,
     },
-    /// Start a persistent worker; --background returns when it is ready
+    /// Open the terminal UI for an already running worker
+    Attach,
+    /// Start or attach to a persistent worker; --background returns when it is ready
     Start {
         #[arg(long)]
         background: bool,
@@ -353,6 +355,22 @@ async fn run(args: &Cli) -> crate::control::Result<Reply> {
             }
             return Ok(reply);
         }
+        Some(Command::Attach) => {
+            if !use_tui(args) {
+                return Err(Failure::new(
+                    "invalid_arguments",
+                    "attach requires an interactive terminal",
+                ));
+            }
+            let status = execute(&output, &Action::Status { id: None }, args).await?;
+            if status.ok && status.data["running"] != true {
+                return Err(Failure::new(
+                    "worker_unavailable",
+                    "No running worker for this directory. Use oxget start.",
+                ));
+            }
+            return attach(&output, args, status).await;
+        }
         Some(Command::Start { background: true }) => return background(&output, args).await,
         Some(Command::Start { background: false }) => {
             if args.json {
@@ -360,6 +378,10 @@ async fn run(args: &Cli) -> crate::control::Result<Reply> {
                     "invalid_arguments",
                     "Use start --background --json to get a readiness response",
                 ));
+            }
+            if use_tui(args) {
+                let status = background(&output, args).await?;
+                return attach(&output, args, status).await;
             }
             return worker(&output, args).await;
         }
@@ -463,11 +485,25 @@ async fn wait_for_unlock(output: &Path) -> crate::control::Result<()> {
     }
 }
 
+fn use_tui(args: &Cli) -> bool {
+    matches!(
+        args.command,
+        None | Some(Command::Attach | Command::Start { background: false })
+    ) && !args.no_tui
+        && !args.json
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+}
+
 async fn legacy(output: &Path, urls: Vec<String>, args: &Cli) -> crate::control::Result<Reply> {
     let hashes =
         crate::checksum::for_urls(&urls, args.sha256.as_deref(), args.sha256sums.as_deref())
             .map_err(|error| Failure::new("invalid_arguments", error.to_string()))?;
     let Some(store) = Store::try_open(output).map_err(Failure::io)? else {
+        if urls.is_empty() && use_tui(args) {
+            let status = background(output, args).await?;
+            return attach(output, args, status).await;
+        }
         let action = if urls.is_empty() {
             Action::Status { id: None }
         } else {
@@ -479,10 +515,7 @@ async fn legacy(output: &Path, urls: Vec<String>, args: &Cli) -> crate::control:
         };
         return execute(output, &action, args).await;
     };
-    let interactive = !args.no_tui
-        && !args.json
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal();
+    let interactive = use_tui(args);
     if args.paused && !interactive {
         return Err(Failure::new(
             "invalid_arguments",
@@ -502,7 +535,12 @@ async fn legacy(output: &Path, urls: Vec<String>, args: &Cli) -> crate::control:
         app.queue.held = true;
     }
     app.save().map_err(Failure::io)?;
-    app.run(interactive).await.map_err(Failure::io)?;
+    if interactive {
+        drop(app);
+        let status = background(output, args).await?;
+        return attach(output, args, status).await;
+    }
+    app.run(false).await.map_err(Failure::io)?;
     let data = app.snapshot(&Action::Status { id: None }, &Change::default());
     let failed = app
         .queue
@@ -558,7 +596,7 @@ async fn worker(output: &Path, args: &Cli) -> crate::control::Result<Reply> {
             output.join(".oxget/worker.log"),
         ));
     }
-    app.run_worker().await.map_err(Failure::io)?;
+    app.run(true).await.map_err(Failure::io)?;
     if args.exit_when_done && app.queue.jobs.iter().any(|job| job.status.failed()) {
         let code = if app
             .queue
@@ -578,6 +616,36 @@ async fn worker(output: &Path, args: &Cli) -> crate::control::Result<Reply> {
         &Action::Status { id: None },
         &Change::default(),
     )))
+}
+
+async fn attach(output: &Path, args: &Cli, initial: Reply) -> crate::control::Result<Reply> {
+    if !initial.ok {
+        return Ok(initial);
+    }
+    let once = initial.data["exit_when_done"] == true;
+    crate::ui::attach(&output.join(".oxget"), initial.data)
+        .await
+        .map_err(Failure::io)?;
+    let mut status = execute(output, &Action::Status { id: None }, args).await?;
+    if status.ok
+        && status.data["running"] == false
+        && (once || args.command.is_none())
+        && status.data["overall"]["files_failed"].as_u64().unwrap_or(0) > 0
+    {
+        let verification = status.data["jobs"]
+            .as_array()
+            .is_some_and(|jobs| jobs.iter().any(|job| job["state"] == "verification_failed"));
+        status.ok = false;
+        status.error = Some(Failure::new(
+            if verification {
+                "verification_failed"
+            } else {
+                "download_failed"
+            },
+            "Worker finished with failed jobs",
+        ));
+    }
+    Ok(status)
 }
 
 async fn background(output: &Path, args: &Cli) -> crate::control::Result<Reply> {
